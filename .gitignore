@@ -1,0 +1,17 @@
+# Build artifacts
+bin/
+obj/
+*.exe
+*.pdb
+*.dll
+*.cache
+
+# Runtime / personal data
+*.addr
+notifications_history.txt
+live_log.txt
+*.csv
+
+# Python
+__pycache__/
+*.pyc

@@ -25,12 +25,14 @@ The watch only advertises intermittently; wake the screen before scanning.
   truncates around 125 characters (120 is safe), max payload 254.
 - **Read PDFs on the watch**: `pdf2txt.py` extracts text offline (ASCII85 +
   Flate) and the GUI pages it to the watch as notifications.
-- **Notification management**: persisted history (resend/delete), reader
-  pause/resume/range, and an experimental clear-on-watch probe.
-- **Data collection**: steps, activity, sleep summary and stages, and PPG
-  (heart rate / blood pressure / SpO2) history. Results are appended to CSV.
+- **Notification management**: compose/send, persisted sent-history
+  (read/load, resend, delete), plus experimental watch-side read/delete probes
+  (Lefun is send-only, so these are best-effort).
+- **Health dashboard**: one panel for steps, activity, sleep summary/stages and
+  PPG (heart rate / blood pressure / SpO2) with graphical analysis (bar, line
+  and pie charts). Results are appended to CSV.
 - **Live feed**: every frame from the watch is decoded and shown in real time,
-  optionally logged to `live_log.txt`.
+  optionally logged to `live_log.txt`; live PPG readings plot as they arrive.
 
 ## Files
 
@@ -56,7 +58,8 @@ csc /target:winexe /out:TF10Control.exe /r:Windows.winmd ^
     /r:System.Runtime.InteropServices.WindowsRuntime.dll ^
     /r:System.Threading.Tasks.dll /r:System.Collections.dll ^
     /r:System.ObjectModel.dll /r:System.Core.dll ^
-    /r:System.Windows.Forms.dll /r:System.Drawing.dll Tf10Gui.cs
+    /r:System.Windows.Forms.dll /r:System.Drawing.dll ^
+    /r:System.Windows.Forms.DataVisualization.dll Tf10Gui.cs
 ```
 
 `pdf2txt.py` must sit next to the built executable.

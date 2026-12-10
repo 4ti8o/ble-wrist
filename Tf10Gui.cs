@@ -9,6 +9,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using System.Windows.Forms.DataVisualization.Charting;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Windows.Devices.Bluetooth;
 using Windows.Devices.Bluetooth.Advertisement;
@@ -79,6 +80,7 @@ class MainForm : Form
     TextBox txtNotifBody;
     Label lblNotifCount;
     ListBox lstNotifHistory;
+    TextBox txtWatchNotif;
     List<NotifEntry> notifHistory = new List<NotifEntry>();
     class NotifEntry { public DateTime Time; public int TypeIndex; public string Text; }
 
@@ -90,6 +92,24 @@ class MainForm : Form
     CheckBox cbLiveRecord;
     NumericUpDown numDays;
     string lastRealtime;
+
+    // ---- health / charts ----
+    Chart chartHealth;
+    ComboBox cmbChart;
+    Label lblHealthSummary;
+    List<StepDay> stepDays = new List<StepDay>();
+    List<ActPoint> actPoints = new List<ActPoint>();
+    List<SleepSeg> sleepSegs = new List<SleepSeg>();
+    List<PpgPoint> hrPoints = new List<PpgPoint>();
+    List<PpgPoint> spo2Points = new List<PpgPoint>();
+    List<PpgPoint> bpPoints = new List<PpgPoint>();
+    int sleepMinutesTotal = 0;
+    int todaySteps = -1;
+
+    class StepDay { public string Date; public int Steps; public int Dist; public int Cal; }
+    class ActPoint { public string Label; public int Steps; public int Dist; public int Cal; }
+    class SleepSeg { public string Label; public int Type; }
+    class PpgPoint { public string Label; public int V1; public int V2; }
 
     public MainForm()
     {
@@ -244,6 +264,7 @@ class MainForm : Form
                         string line = string.Format("{0:HH:mm:ss.fff}  cmd=0x{1:X2}  {2}", DateTime.Now, cmd, DecodeFrame(cmd, p));
                         liveFeed.Enqueue(line);
                         lastRealtime = line;
+                        OnLiveFrame(cmd, p);
                     }
                     rx.Enqueue(b);
                 }
@@ -861,30 +882,75 @@ class MainForm : Form
         RefreshHistoryList();
     }
 
-    async Task DoProbeClear()
+    async Task DoWatchNotifProbe(bool clear)
     {
         if (dev == null) { Log("Not connected."); return; }
-        Log("Probing notification-clear frames (experimental)...");
+        if (txtWatchNotif != null) { txtWatchNotif.Clear(); txtWatchNotif.Text = (clear ? "Deleting on watch (probe)..." : "Reading from watch (probe)...") + Environment.NewLine; }
+        Log(clear ? "Probing notification-delete frames..." : "Probing notification-read frames...");
         var frames = new List<byte[]>();
-        frames.Add(Build(CMD_NOTIFICATION, new byte[] { 0x00, 0x01, 0x01 }));
-        frames.Add(Build(CMD_NOTIFICATION, new byte[] { 0x1F, 0x01, 0x01 }));
-        frames.Add(Build(CMD_NOTIFICATION, new byte[] { 0x00 }));
-        frames.Add(Build(CMD_NOTIFICATION, new byte[] { 0x02, 0x00, 0x00 }));
-        frames.Add(Build(CMD_NOTIFICATION, new byte[] { 0xFF, 0x01, 0x01 }));
+        if (clear)
+        {
+            frames.Add(Build(CMD_NOTIFICATION, new byte[] { 0x00, 0x01, 0x01 }));
+            frames.Add(Build(CMD_NOTIFICATION, new byte[] { 0x1F, 0x01, 0x01 }));
+            frames.Add(Build(CMD_NOTIFICATION, new byte[] { 0x00 }));
+            frames.Add(Build(CMD_NOTIFICATION, new byte[] { 0x02, 0x00, 0x00 }));
+            frames.Add(Build(CMD_NOTIFICATION, new byte[] { 0xFF, 0x01, 0x01 }));
+        }
+        else
+        {
+            frames.Add(Build((byte)0x16, new byte[] { 0x00 }));
+            frames.Add(Build(CMD_NOTIFICATION, new byte[] { 0x00 }));
+            frames.Add(Build(CMD_NOTIFICATION, new byte[] { 0x01 }));
+            frames.Add(Build((byte)0x18, new byte[] { 0x00 }));
+        }
+        int hits = 0;
         foreach (var f in frames)
         {
             byte[] tmp; while (rx.TryDequeue(out tmp)) { }
             Log("TX " + BitConverter.ToString(f));
             await wc.WriteValueAsync(f.AsBuffer(), GattWriteOption.WriteWithoutResponse);
-            int end = Environment.TickCount + 800;
+            int end = Environment.TickCount + 900;
             while (Environment.TickCount < end)
             {
                 byte[] n;
-                if (rx.TryDequeue(out n)) Log("RX " + BitConverter.ToString(n));
+                if (rx.TryDequeue(out n))
+                {
+                    Log("RX " + BitConverter.ToString(n));
+                    if (AppendWatchNotif(n)) hits++;
+                }
                 else await Task.Delay(40);
             }
         }
-        Log("Clear probe finished. No stock clear command exists; if the list is unchanged, it is not supported.");
+        if (txtWatchNotif != null && hits == 0)
+        {
+            txtWatchNotif.AppendText(clear
+                ? "No watch response. Lefun has no documented notification-delete command."
+                : "No watch response. Lefun notifications are send-only; the watch does not expose stored notifications.");
+            txtWatchNotif.AppendText(Environment.NewLine);
+        }
+        Log(clear ? "Delete-on-watch probe finished." : "Read-from-watch probe finished.");
+    }
+
+    bool AppendWatchNotif(byte[] frame)
+    {
+        byte cmd; byte[] p;
+        if (!TryParse(frame, out cmd, out p)) return false;
+        if (cmd != CMD_NOTIFICATION && cmd != 0x16 && cmd != 0x18) return false;
+        string txt = ExtractText(p);
+        if (txtWatchNotif != null)
+            txtWatchNotif.AppendText(string.Format("{0:HH:mm:ss} cmd=0x{1:X2} {2}{3}{4}",
+                DateTime.Now, cmd, p == null ? "" : BitConverter.ToString(p),
+                txt.Length > 0 ? "  => " : "", txt) + Environment.NewLine);
+        return txt.Length > 0;
+    }
+
+    static string ExtractText(byte[] p)
+    {
+        if (p == null || p.Length == 0) return "";
+        var sb = new StringBuilder();
+        foreach (byte b in p) if (b >= 32 && b < 127) sb.Append((char)b);
+        string s = sb.ToString().Trim();
+        return s.Length >= 3 ? s : "";
     }
 
     // ================= live feed / data collection =================
@@ -908,20 +974,25 @@ class MainForm : Form
 
     string CsvPath(string name) { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, name); }
 
-    async Task DoSteps(int daysAgo)
+    async Task<StepDay> DoSteps(int daysAgo)
     {
         var r = await Exchange(CMD_STEPS_DATA, E((byte)daysAgo), 4000, false);
-        if (r.Count == 0 || r[0].Length < 16) { Log("No steps data (daysAgo=" + daysAgo + ")."); return; }
+        if (r.Count == 0 || r[0].Length < 16) { Log("No steps data (daysAgo=" + daysAgo + ")."); return null; }
         byte[] p = r[0];
         int steps = BeInt(p, 4), dist = BeInt(p, 8), cal = BeInt(p, 12);
         string date = string.Format("20{0:D2}-{1:D2}-{2:D2}", p[1], p[2], p[3]);
         Log(string.Format("Steps {0}: {1} steps, {2} m, {3} kcal", date, steps, dist, cal));
         AppendCsv(CsvPath("steps.csv"), "date,daysAgo,steps,distance_m,calories", string.Format("{0},{1},{2},{3},{4}", date, daysAgo, steps, dist, cal));
+        if (daysAgo == 0) { todaySteps = steps; UpdateHealthSummary(); }
+        return new StepDay { Date = date, Steps = steps, Dist = dist, Cal = cal };
     }
 
     async Task Do7DaySteps()
     {
-        for (int d = 0; d < 7; d++) { await DoSteps(d); await Task.Delay(150); }
+        stepDays.Clear();
+        for (int d = 6; d >= 0; d--) { var sd = await DoSteps(d); if (sd != null) stepDays.Add(sd); await Task.Delay(150); }
+        if (cmbChart != null) cmbChart.SelectedIndex = 0;
+        RefreshChart();
     }
 
     async Task DoActivity(int daysAgo)
@@ -929,14 +1000,19 @@ class MainForm : Form
         var r = await ExchangeUntil(CMD_ACTIVITY_DATA, E((byte)daysAgo), 8000, p => p.Length >= 3 && p[1] > 0 && p[2] >= p[1]);
         if (r.Count == 0) { Log("No activity data (daysAgo=" + daysAgo + ")."); return; }
         Log(string.Format("Activity daysAgo {0}: {1} records.", daysAgo, r[0].Length >= 2 ? r[0][1] : 0));
+        actPoints.Clear();
         foreach (var p in r)
         {
             if (p.Length < 14) continue;
             string date = string.Format("20{0:D2}-{1:D2}-{2:D2}", p[3], p[4], p[5]);
             string time = string.Format("{0:D2}:{1:D2}", p[6], p[7]);
-            Log(string.Format("  #{0}/{1} {2} {3}: {4} steps, {5} m, {6} kcal", p[2], p[1], date, time, BeShort(p, 8), BeShort(p, 10), BeShort(p, 12)));
-            AppendCsv(CsvPath("activity.csv"), "date,time,daysAgo,steps,distance_m,calories", string.Format("{0},{1},{2},{3},{4},{5}", date, time, daysAgo, BeShort(p, 8), BeShort(p, 10), BeShort(p, 12)));
+            int steps = BeShort(p, 8), dist = BeShort(p, 10), cal = BeShort(p, 12);
+            Log(string.Format("  #{0}/{1} {2} {3}: {4} steps, {5} m, {6} kcal", p[2], p[1], date, time, steps, dist, cal));
+            AppendCsv(CsvPath("activity.csv"), "date,time,daysAgo,steps,distance_m,calories", string.Format("{0},{1},{2},{3},{4},{5}", date, time, daysAgo, steps, dist, cal));
+            actPoints.Add(new ActPoint { Label = time, Steps = steps, Dist = dist, Cal = cal });
         }
+        if (cmbChart != null) cmbChart.SelectedIndex = 1;
+        RefreshChart();
     }
 
     async Task DoSleepTime(int daysAgo)
@@ -945,9 +1021,11 @@ class MainForm : Form
         if (r.Count == 0 || r[0].Length < 6) { Log("No sleep summary (daysAgo=" + daysAgo + ")."); return; }
         byte[] p = r[0];
         int mins = BeShort(p, 4);
+        sleepMinutesTotal = mins;
         string date = string.Format("20{0:D2}-{1:D2}-{2:D2}", p[1], p[2], p[3]);
         Log(string.Format("Sleep {0}: {1} min ({2}h{3:D2}m)", date, mins, mins / 60, mins % 60));
         AppendCsv(CsvPath("sleep.csv"), "date,daysAgo,minutes", string.Format("{0},{1},{2}", date, daysAgo, mins));
+        UpdateHealthSummary();
     }
 
     async Task DoSleepStages(int daysAgo)
@@ -955,6 +1033,7 @@ class MainForm : Form
         var r = await ExchangeUntil(CMD_SLEEP_DATA, E((byte)daysAgo), 8000, p => p.Length >= 5 && BeShort(p, 3) >= BeShort(p, 1));
         if (r.Count == 0) { Log("No sleep stages (daysAgo=" + daysAgo + ")."); return; }
         Log(string.Format("Sleep stages daysAgo {0}: {1} records.", daysAgo, r.Count));
+        sleepSegs.Clear();
         foreach (var p in r)
         {
             if (p.Length < 11) continue;
@@ -964,7 +1043,10 @@ class MainForm : Form
             string time = string.Format("{0:D2}:{1:D2}", p[8], p[9]);
             Log(string.Format("  {0} {1} {2}", date, time, tn));
             AppendCsv(CsvPath("sleep_stages.csv"), "date,time,daysAgo,type", string.Format("{0},{1},{2},{3}", date, time, daysAgo, tn));
+            sleepSegs.Add(new SleepSeg { Label = time, Type = type });
         }
+        if (cmbChart != null) cmbChart.SelectedIndex = 2;
+        RefreshChart();
     }
 
     async Task DoStartPpg(int type)
@@ -980,6 +1062,8 @@ class MainForm : Form
         var r = await ExchangeUntil(CMD_PPG_DATA, E((byte)(1 << type)), 8000, p => p.Length >= 3 && p[1] > 0 && p[2] >= p[1]);
         if (r.Count == 0) { Log("No PPG history (type " + type + ")."); return; }
         Log("PPG history type " + type + ": " + r.Count + " records.");
+        var target = type == 0 ? hrPoints : type == 2 ? spo2Points : bpPoints;
+        target.Clear();
         foreach (var p in r)
         {
             if (p.Length < 10) continue;
@@ -991,7 +1075,160 @@ class MainForm : Form
             string time = string.Format("{0:D2}:{1:D2}:{2:D2}", p[6], p[7], p[8]);
             Log(string.Format("  {0} {1} = {2}", date, time, v));
             AppendCsv(CsvPath("ppg.csv"), "type,date,time,value1,value2", string.Format("{0},{1},{2},{3},{4}", t, date, time, p[9], dl > 1 ? p[10] : 0));
+            target.Add(new PpgPoint { Label = time, V1 = p[9], V2 = dl > 1 ? p[10] : 0 });
         }
+        if (cmbChart != null) cmbChart.SelectedIndex = type == 0 ? 3 : type == 2 ? 4 : 5;
+        RefreshChart();
+        UpdateHealthSummary();
+    }
+
+    // ================= health charts =================
+    void OnLiveFrame(byte cmd, byte[] p)
+    {
+        if (cmd == CMD_PPG_RESULT && p != null && p.Length >= 2)
+        {
+            int t = LowestBit(p[0]);
+            int v1 = p[1];
+            int v2 = p.Length > 2 ? p[2] : 0;
+            string label = DateTime.Now.ToString("HH:mm:ss");
+            if (!IsDisposed) BeginInvoke((Action)(() => AddPpgPoint(t, v1, v2, label)));
+        }
+    }
+
+    int ModeForPpg(int type) { return type == 0 ? 3 : type == 2 ? 4 : 5; }
+
+    void AddPpgPoint(int type, int v1, int v2, string label)
+    {
+        var target = type == 0 ? hrPoints : type == 2 ? spo2Points : bpPoints;
+        target.Add(new PpgPoint { Label = label, V1 = v1, V2 = v2 });
+        while (target.Count > 200) target.RemoveAt(0);
+        UpdateHealthSummary();
+        if (cmbChart != null && cmbChart.SelectedIndex == ModeForPpg(type)) RefreshChart();
+    }
+
+    void UpdateHealthSummary()
+    {
+        if (lblHealthSummary == null) return;
+        int steps = todaySteps;
+        if (steps < 0 && stepDays.Count > 0) steps = stepDays[stepDays.Count - 1].Steps;
+        string hr = hrPoints.Count > 0 ? hrPoints[hrPoints.Count - 1].V1 + " bpm" : "-";
+        string spo2 = spo2Points.Count > 0 ? spo2Points[spo2Points.Count - 1].V1 + "%" : "-";
+        string bp = bpPoints.Count > 0 ? bpPoints[bpPoints.Count - 1].V1 + "/" + bpPoints[bpPoints.Count - 1].V2 : "-";
+        string sleep = sleepMinutesTotal > 0 ? (sleepMinutesTotal / 60) + "h" + (sleepMinutesTotal % 60).ToString("D2") + "m" : "-";
+        lblHealthSummary.Text = string.Format("Steps {0} | Sleep {1} | HR {2} | SpO2 {3} | BP {4}",
+            steps >= 0 ? steps.ToString() : "-", sleep, hr, spo2, bp);
+    }
+
+    void RefreshChart()
+    {
+        if (chartHealth == null) return;
+        chartHealth.Series.Clear();
+        chartHealth.Titles.Clear();
+        int mode = cmbChart == null ? 0 : cmbChart.SelectedIndex;
+        if (mode == 0)
+        {
+            if (stepDays.Count == 0) chartHealth.Titles.Add("Steps: no data yet (click 7-day steps)");
+            else
+            {
+                var s = new Series("Steps");
+                s.ChartType = SeriesChartType.Column;
+                s.IsValueShownAsLabel = true;
+                s.Color = Color.SteelBlue;
+                foreach (var d in stepDays)
+                {
+                    string lbl = d.Date.Length >= 5 ? d.Date.Substring(5) : d.Date;
+                    s.Points.AddXY(lbl, d.Steps);
+                }
+                chartHealth.Series.Add(s);
+                chartHealth.Titles.Add("Steps - last " + stepDays.Count + " days");
+            }
+        }
+        else if (mode == 1)
+        {
+            if (actPoints.Count == 0) chartHealth.Titles.Add("Activity: no data yet (click Activity)");
+            else
+            {
+                var s = new Series("Steps");
+                s.ChartType = SeriesChartType.Line;
+                s.BorderWidth = 2;
+                s.MarkerStyle = MarkerStyle.Circle;
+                s.MarkerSize = 6;
+                s.Color = Color.SeaGreen;
+                foreach (var p in actPoints) s.Points.AddXY(p.Label, p.Steps);
+                chartHealth.Series.Add(s);
+                chartHealth.Titles.Add("Activity for selected day");
+            }
+        }
+        else if (mode == 2)
+        {
+            int awake = 0, light = 0, deep = 0;
+            foreach (var g in sleepSegs)
+            {
+                if (g.Type == 1) awake++;
+                else if (g.Type == 2) light++;
+                else if (g.Type == 3) deep++;
+            }
+            if (awake + light + deep == 0) chartHealth.Titles.Add("Sleep stages: no data yet (click Sleep stages)");
+            else
+            {
+                var s = new Series("Sleep");
+                s.ChartType = SeriesChartType.Pie;
+                int i0 = s.Points.AddXY("Awake", awake); s.Points[i0].Color = Color.Orange;
+                int i1 = s.Points.AddXY("Light", light); s.Points[i1].Color = Color.DodgerBlue;
+                int i2 = s.Points.AddXY("Deep", deep); s.Points[i2].Color = Color.DarkBlue;
+                s.IsValueShownAsLabel = true;
+                chartHealth.Series.Add(s);
+                chartHealth.Titles.Add("Sleep stages" + (sleepMinutesTotal > 0
+                    ? " (" + (sleepMinutesTotal / 60) + "h" + (sleepMinutesTotal % 60).ToString("D2") + "m)"
+                    : ""));
+            }
+        }
+        else if (mode == 3 || mode == 4)
+        {
+            var list = mode == 3 ? hrPoints : spo2Points;
+            string name = mode == 3 ? "Heart rate" : "SpO2";
+            if (list.Count == 0) chartHealth.Titles.Add(name + ": no data yet");
+            else
+            {
+                var s = new Series(name);
+                s.ChartType = SeriesChartType.Line;
+                s.BorderWidth = 2;
+                s.MarkerStyle = MarkerStyle.Circle;
+                s.MarkerSize = 5;
+                s.Color = mode == 3 ? Color.Crimson : Color.MediumPurple;
+                foreach (var p in list) s.Points.AddXY(p.Label, p.V1);
+                chartHealth.Series.Add(s);
+                chartHealth.Titles.Add(name);
+            }
+        }
+        else
+        {
+            if (bpPoints.Count == 0) chartHealth.Titles.Add("Blood pressure: no data yet");
+            else
+            {
+                var sys = new Series("Systolic");
+                sys.ChartType = SeriesChartType.Line;
+                sys.BorderWidth = 2;
+                sys.MarkerStyle = MarkerStyle.Circle;
+                sys.Color = Color.Firebrick;
+                var dia = new Series("Diastolic");
+                dia.ChartType = SeriesChartType.Line;
+                dia.BorderWidth = 2;
+                dia.MarkerStyle = MarkerStyle.Circle;
+                dia.Color = Color.RoyalBlue;
+                foreach (var p in bpPoints) { sys.Points.AddXY(p.Label, p.V1); dia.Points.AddXY(p.Label, p.V2); }
+                chartHealth.Series.Add(sys);
+                chartHealth.Series.Add(dia);
+                chartHealth.Titles.Add("Blood pressure");
+            }
+        }
+        if (chartHealth.ChartAreas.Count > 0)
+        {
+            var ca = chartHealth.ChartAreas[0];
+            ca.AxisX.LabelStyle.Angle = (mode == 0 || mode == 1) ? -45 : 0;
+            ca.AxisX.Interval = mode == 0 ? 1 : 0;
+        }
+        chartHealth.Invalidate();
     }
 
     // ================= helpers =================
@@ -1126,7 +1363,7 @@ class MainForm : Form
         tabs.TabPages.Add(BuildRemindersTab());
         tabs.TabPages.Add(BuildReaderTab());
         tabs.TabPages.Add(BuildNotificationsTab());
-        tabs.TabPages.Add(BuildLiveTab());
+        tabs.TabPages.Add(BuildHealthTab());
         tabs.TabPages.Add(BuildToolsTab());
 
         liveTimer = new System.Windows.Forms.Timer();
@@ -1349,54 +1586,88 @@ class MainForm : Form
         txtNotifBody.TextChanged += (s, e) => { if (lblNotifCount != null) lblNotifCount.Text = SanitizeForWatch(txtNotifBody.Text).Length + " / 254 (watch ~120)"; };
         t.Controls.Add(txtNotifBody);
 
-        t.Controls.Add(Btn("Send", 15, 135, 90, async (s, e) => await Guard(DoNotifSend)));
-        t.Controls.Add(Btn("Probe clear on watch", 115, 135, 150, async (s, e) => await Guard(DoProbeClear)));
-        t.Controls.Add(Btn("History -> composer", 275, 135, 150, (s, e) => DoNotifLoad()));
+        t.Controls.Add(Btn("Send", 15, 135, 80, async (s, e) => await Guard(DoNotifSend)));
+        t.Controls.Add(Btn("Read / load", 103, 135, 100, (s, e) => DoNotifLoad()));
+        t.Controls.Add(Btn("Resend", 211, 135, 110, async (s, e) => await Guard(DoNotifResend)));
+        t.Controls.Add(Btn("Delete selected", 329, 135, 120, (s, e) => DoNotifDelete()));
+        t.Controls.Add(Btn("Clear history", 457, 135, 110, (s, e) => DoNotifClearHistory()));
 
-        t.Controls.Add(Lbl("History (newest first):", 15, 175));
-        lstNotifHistory = new ListBox { Location = new Point(15, 195), Width = 755, Height = 170, Font = new Font("Consolas", 8.5f) };
+        t.Controls.Add(Lbl("Sent history (newest first) - double-click to read:", 15, 173));
+        lstNotifHistory = new ListBox { Location = new Point(15, 193), Width = 760, Height = 135, Font = new Font("Consolas", 8.5f) };
         lstNotifHistory.DoubleClick += (s, e) => DoNotifLoad();
         t.Controls.Add(lstNotifHistory);
 
-        t.Controls.Add(Btn("Resend selected", 15, 375, 130, async (s, e) => await Guard(DoNotifResend)));
-        t.Controls.Add(Btn("Delete selected", 155, 375, 130, (s, e) => DoNotifDelete()));
-        t.Controls.Add(Btn("Clear history", 295, 375, 110, (s, e) => DoNotifClearHistory()));
-        t.Controls.Add(Lbl("Saved to notifications_history.txt. 'Probe clear' is experimental: the stock protocol has no documented clear command.", 15, 412));
+        t.Controls.Add(Lbl("Watch notifications (experimental - stock Lefun is send-only):", 15, 336));
+        txtWatchNotif = new TextBox { Location = new Point(15, 356), Width = 610, Height = 110, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Font = new Font("Consolas", 8.5f), BackColor = Color.White };
+        t.Controls.Add(txtWatchNotif);
+        t.Controls.Add(Btn("Read from watch", 635, 356, 140, async (s, e) => await Guard(() => DoWatchNotifProbe(false))));
+        t.Controls.Add(Btn("Delete on watch", 635, 392, 140, async (s, e) => await Guard(() => DoWatchNotifProbe(true))));
+        t.Controls.Add(Lbl("Host history is saved to notifications_history.txt. Watch probes try likely frames; empty means unsupported.", 15, 472));
 
         LoadHistory();
         return t;
     }
 
-    TabPage BuildLiveTab()
+    TabPage BuildHealthTab()
     {
-        var t = new TabPage("Live");
-        lblLiveLatest = new Label { Location = new Point(15, 15), AutoSize = true, Text = "Last: (waiting for data)", Font = new Font("Segoe UI Semibold", 9f) };
-        t.Controls.Add(lblLiveLatest);
-        cbLiveRecord = new CheckBox { Text = "Save feed to live_log.txt", Location = new Point(500, 13), AutoSize = true };
-        t.Controls.Add(cbLiveRecord);
-        t.Controls.Add(Btn("Clear", 690, 10, 70, (s, e) => { if (txtLive != null) txtLive.Clear(); }));
+        var t = new TabPage("Health");
+        t.Controls.Add(Lbl("Chart:", 15, 14));
+        cmbChart = new ComboBox { Location = new Point(65, 11), Width = 185, DropDownStyle = ComboBoxStyle.DropDownList };
+        cmbChart.Items.Add("Steps (7 days)");
+        cmbChart.Items.Add("Activity (day)");
+        cmbChart.Items.Add("Sleep stages");
+        cmbChart.Items.Add("Heart rate");
+        cmbChart.Items.Add("SpO2");
+        cmbChart.Items.Add("Blood pressure");
+        cmbChart.SelectedIndex = 0;
+        cmbChart.SelectedIndexChanged += (s, e) => RefreshChart();
+        t.Controls.Add(cmbChart);
 
-        txtLive = new TextBox { Location = new Point(15, 40), Width = 745, Height = 235, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Font = new Font("Consolas", 8.5f), BackColor = Color.Black, ForeColor = Color.Gainsboro };
+        lblHealthSummary = new Label { Location = new Point(265, 15), AutoSize = true, Text = "No data yet" };
+        t.Controls.Add(lblHealthSummary);
+
+        t.Controls.Add(Lbl("Days ago:", 15, 46));
+        numDays = new NumericUpDown { Location = new Point(85, 43), Width = 55, Minimum = 0, Maximum = 6, Value = 0 };
+        t.Controls.Add(numDays);
+        t.Controls.Add(Btn("Steps today", 150, 41, 100, async (s, e) => await Guard(() => DoSteps(0))));
+        t.Controls.Add(Btn("7-day steps", 258, 41, 100, async (s, e) => await Guard(Do7DaySteps)));
+        t.Controls.Add(Btn("Activity", 366, 41, 90, async (s, e) => await Guard(() => DoActivity((int)numDays.Value))));
+        t.Controls.Add(Btn("Sleep summary", 464, 41, 110, async (s, e) => await Guard(() => DoSleepTime((int)numDays.Value))));
+        t.Controls.Add(Btn("Sleep stages", 582, 41, 110, async (s, e) => await Guard(() => DoSleepStages((int)numDays.Value))));
+
+        t.Controls.Add(Btn("Start HR", 15, 78, 90, async (s, e) => await Guard(() => DoStartPpg(0))));
+        t.Controls.Add(Btn("Start SpO2", 113, 78, 100, async (s, e) => await Guard(() => DoStartPpg(2))));
+        t.Controls.Add(Btn("Start BP", 221, 78, 90, async (s, e) => await Guard(() => DoStartPpg(1))));
+        t.Controls.Add(Btn("HR history", 319, 78, 100, async (s, e) => await Guard(() => DoPpgData(0))));
+        t.Controls.Add(Btn("SpO2 history", 427, 78, 110, async (s, e) => await Guard(() => DoPpgData(2))));
+        t.Controls.Add(Btn("BP history", 545, 78, 100, async (s, e) => await Guard(() => DoPpgData(1))));
+
+        chartHealth = new Chart { Location = new Point(15, 115), Size = new Size(760, 250), BackColor = Color.White };
+        chartHealth.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+        var ca = new ChartArea("ca");
+        ca.BackColor = Color.WhiteSmoke;
+        ca.AxisX.MajorGrid.LineColor = Color.Gainsboro;
+        ca.AxisY.MajorGrid.LineColor = Color.Gainsboro;
+        ca.AxisX.LabelStyle.Font = new Font("Segoe UI", 8f);
+        ca.AxisY.LabelStyle.Font = new Font("Segoe UI", 8f);
+        chartHealth.ChartAreas.Add(ca);
+        var lg = new Legend("lg");
+        lg.Docking = Docking.Top;
+        chartHealth.Legends.Add(lg);
+        t.Controls.Add(chartHealth);
+
+        lblLiveLatest = new Label { Location = new Point(15, 374), AutoSize = true, Text = "Last: (waiting for data)", Font = new Font("Segoe UI Semibold", 9f) };
+        t.Controls.Add(lblLiveLatest);
+        cbLiveRecord = new CheckBox { Text = "Save feed to live_log.txt", Location = new Point(500, 371), AutoSize = true };
+        t.Controls.Add(cbLiveRecord);
+        t.Controls.Add(Btn("Clear", 690, 366, 70, (s, e) => { if (txtLive != null) txtLive.Clear(); }));
+
+        txtLive = new TextBox { Location = new Point(15, 394), Width = 760, Height = 96, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Font = new Font("Consolas", 8.5f), BackColor = Color.Black, ForeColor = Color.Gainsboro };
+        txtLive.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom;
         t.Controls.Add(txtLive);
 
-        t.Controls.Add(Lbl("Days ago (0 = today):", 15, 288));
-        numDays = new NumericUpDown { Location = new Point(160, 285), Width = 60, Minimum = 0, Maximum = 6, Value = 0 };
-        t.Controls.Add(numDays);
-
-        t.Controls.Add(Btn("Steps today", 15, 318, 110, async (s, e) => await Guard(() => DoSteps(0))));
-        t.Controls.Add(Btn("7-day steps", 135, 318, 100, async (s, e) => await Guard(Do7DaySteps)));
-        t.Controls.Add(Btn("Activity", 245, 318, 90, async (s, e) => await Guard(() => DoActivity((int)numDays.Value))));
-        t.Controls.Add(Btn("Sleep summary", 345, 318, 110, async (s, e) => await Guard(() => DoSleepTime((int)numDays.Value))));
-        t.Controls.Add(Btn("Sleep stages", 465, 318, 110, async (s, e) => await Guard(() => DoSleepStages((int)numDays.Value))));
-
-        t.Controls.Add(Btn("Start HR", 15, 356, 90, async (s, e) => await Guard(() => DoStartPpg(0))));
-        t.Controls.Add(Btn("Start SpO2", 115, 356, 100, async (s, e) => await Guard(() => DoStartPpg(2))));
-        t.Controls.Add(Btn("Start BP", 225, 356, 90, async (s, e) => await Guard(() => DoStartPpg(1))));
-        t.Controls.Add(Btn("HR history", 325, 356, 100, async (s, e) => await Guard(() => DoPpgData(0))));
-        t.Controls.Add(Btn("SpO2 history", 435, 356, 110, async (s, e) => await Guard(() => DoPpgData(2))));
-        t.Controls.Add(Btn("BP history", 555, 356, 100, async (s, e) => await Guard(() => DoPpgData(1))));
-
-        t.Controls.Add(Lbl("Realtime frames appear above. Collected data is appended to steps.csv / activity.csv / sleep.csv / sleep_stages.csv / ppg.csv.", 15, 396));
+        RefreshChart();
+        UpdateHealthSummary();
         return t;
     }
 }
